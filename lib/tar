@@ -1,0 +1,114 @@
+#!/bin/bash
+#
+# ColosseumBytes - TinyCP tar compatibility shim
+#
+# Purpose:
+#   Work around the TinyCP DomainRestore bug where www.tar.gz is
+#   incorrectly invoked with:
+#
+#       tar -zcf <archive>/www.tar.gz -C <DocumentRoot>
+#
+#   instead of extracting the existing archive.
+#
+# Safety:
+#   - Only affects the exact TinyCP restore pattern.
+#   - All other tar commands are delegated unchanged to /usr/bin/tar.
+#   - Validates archive, domain metadata and DocumentRoot.
+#   - Fails closed if any validation does not match.
+#
+
+set -u
+
+REAL_TAR="/usr/bin/tar"
+DELETED_BASE="/opt/tinycp/.deleted/domains"
+ACTIVE_BASE="/opt/tinycp/domains"
+LOG_TAG="colosseumbytes-tinycp-tar-compat"
+
+# Only consider the exact malformed TinyCP Restore argument shape:
+#
+#   tar -zcf <...>/www.tar.gz -C <DocumentRoot>
+#
+if [[ "$#" -eq 4 && "$1" == "-zcf" && "$3" == "-C" ]]; then
+
+    ARCHIVE="$2"
+    DEST="$4"
+
+    case "$ARCHIVE" in
+        "$DELETED_BASE"/*/www.tar.gz)
+            ;;
+        *)
+            exec "$REAL_TAR" "$@"
+            ;;
+    esac
+
+    REL="${ARCHIVE#"$DELETED_BASE"/}"
+    DOMAIN="${REL%/www.tar.gz}"
+
+    # Domain must be exactly one directory component.
+    if [[ -z "$DOMAIN" || "$DOMAIN" == */* ]]; then
+        logger -t "$LOG_TAG" \
+            "REFUSED invalid domain derived from archive: $ARCHIVE"
+        exit 64
+    fi
+
+    META="$ACTIVE_BASE/$DOMAIN/domain.json"
+
+    if [[ ! -f "$ARCHIVE" ]]; then
+        logger -t "$LOG_TAG" \
+            "REFUSED archive does not exist: $ARCHIVE"
+        exit 65
+    fi
+
+    if [[ ! -f "$META" ]]; then
+        logger -t "$LOG_TAG" \
+            "REFUSED domain metadata does not exist: $META"
+        exit 66
+    fi
+
+    EXPECTED_DOCROOT="$(
+        /usr/bin/python3 - "$META" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+value = data.get("document_root")
+if not isinstance(value, str) or not value:
+    raise SystemExit(1)
+
+print(value)
+PY
+    )"
+
+    if [[ $? -ne 0 || -z "$EXPECTED_DOCROOT" ]]; then
+        logger -t "$LOG_TAG" \
+            "REFUSED unable to read document_root from: $META"
+        exit 67
+    fi
+
+    DEST_REAL="$(readlink -f -- "$DEST" 2>/dev/null || true)"
+    EXPECTED_REAL="$(readlink -f -- "$EXPECTED_DOCROOT" 2>/dev/null || true)"
+
+    if [[ -z "$DEST_REAL" ||
+          -z "$EXPECTED_REAL" ||
+          "$DEST_REAL" != "$EXPECTED_REAL" ]]; then
+        logger -t "$LOG_TAG" \
+            "REFUSED DocumentRoot mismatch domain=$DOMAIN expected=$EXPECTED_DOCROOT received=$DEST"
+        exit 68
+    fi
+
+    if ! "$REAL_TAR" -tzf "$ARCHIVE" >/dev/null 2>&1; then
+        logger -t "$LOG_TAG" \
+            "REFUSED invalid archive: $ARCHIVE"
+        exit 69
+    fi
+
+    logger -t "$LOG_TAG" \
+        "ColosseumBytes compatibility: translating TinyCP restore for domain=$DOMAIN archive=$ARCHIVE destination=$DEST"
+
+    exec "$REAL_TAR" -xzf "$ARCHIVE" -C "$DEST"
+fi
+
+# Everything else behaves exactly like the operating system tar.
+exec "$REAL_TAR" "$@"

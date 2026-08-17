@@ -1,0 +1,59 @@
+#!/bin/bash
+#
+# ColosseumBytes - TinyCP Apache compatibility shim
+#
+# Component:
+#   ColosseumBytes TinyCP Compatibility Layer
+#
+# Purpose:
+#   Provide TinyCP with a compatibility-only proxy_http2 module view
+#   for the validated Ubuntu 20.04 Apache ESM regression.
+#
+# Important:
+#   This does NOT load mod_proxy_http2.so into Apache.
+#   All apachectl operations other than the exact compatibility case
+#   continue to use the system Apache implementation.
+#
+
+set -u
+
+REAL="/usr/sbin/apachectl"
+EXPECTED_APACHE_BIN="2.4.41-4ubuntu3.23+esm6"
+
+PLACEHOLDER="/etc/apache2/mods-available/proxy_http2.load"
+DIVERTED="/etc/apache2/mods-available/proxy_http2.load.distrib"
+
+# Compatibility applies ONLY to:
+#     apachectl -M
+#
+# Every other invocation is passed transparently to the real apachectl.
+if [[ "$#" -eq 1 && "$1" == "-M" ]]; then
+
+    TMP="$(mktemp)"
+    trap 'rm -f "$TMP"' EXIT
+
+    # Preserve apachectl stderr normally; capture only stdout.
+    "$REAL" "$@" > "$TMP"
+    RC=$?
+
+    cat "$TMP"
+
+    if [[ "$RC" -eq 0 ]]; then
+
+        VERSION="$(
+            dpkg-query -W -f='${Version}' apache2-bin 2>/dev/null || true
+        )"
+
+        if [[ "$VERSION" == "$EXPECTED_APACHE_BIN" ]] \
+           && [[ -f "$DIVERTED" ]] \
+           && grep -q '^# proxy_http2 intentionally disabled\.' "$PLACEHOLDER" 2>/dev/null \
+           && ! grep -q '^[[:space:]]*proxy_http2_module ' "$TMP"
+        then
+            printf ' proxy_http2_module (shared)\n'
+        fi
+    fi
+
+    exit "$RC"
+fi
+
+exec "$REAL" "$@"

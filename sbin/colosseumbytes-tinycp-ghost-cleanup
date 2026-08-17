@@ -1,0 +1,333 @@
+#!/bin/bash
+#
+# ColosseumBytes - TinyCP Ghost Domain Cleanup
+#
+# Purpose:
+#   Detect and quarantine Apache VirtualHost residues recreated by TinyCP
+#   after a domain is deleted from the control panel.
+#
+# Background:
+#   TinyCP DomainDelete removes the active domain, then its Apache
+#   DomainDeleted handler calls GenerateConfig(), recreating apache.conf
+#   and related Apache/SSL files without restoring domain.json.
+#
+# Safety model:
+#   - Dry-run (--scan) by default.
+#   - Never touches a domain that still has domain.json.
+#   - Requires a valid TinyCP recovery backup under .deleted/domains.
+#   - Verifies archived domain_name matches the active directory name.
+#   - Refuses non-empty DocumentRoots.
+#   - Refuses unexpected files or symbolic links.
+#   - Moves residues to quarantine; never deletes them.
+#   - Runs Apache configtest before reload.
+#   - Rolls back automatically if configtest or reload fails.
+#
+
+set -u
+set -o pipefail
+
+ACTIVE_BASE="/opt/tinycp/domains"
+DELETED_BASE="/opt/tinycp/.deleted/domains"
+QUARANTINE_BASE="/srv/colosseumbytes/quarantine/tinycp-delete-ghosts"
+
+APACHECTL="/usr/sbin/apache2ctl"
+REAL_TAR="/usr/bin/tar"
+REAL_GZIP="/usr/bin/gzip"
+
+LOG_TAG="colosseumbytes-tinycp-ghost-cleanup"
+LOCK_FILE="/run/lock/colosseumbytes-tinycp-ghost-cleanup.lock"
+
+MIN_AGE="${COLOSSEUMBYTES_MIN_AGE:-120}"
+MODE="${1:---scan}"
+
+case "$MODE" in
+    --scan|--apply)
+        ;;
+    *)
+        echo "Usage: $0 [--scan|--apply]"
+        exit 64
+        ;;
+esac
+
+mkdir -p "$(dirname "$LOCK_FILE")"
+
+exec 9>"$LOCK_FILE"
+
+if ! flock -n 9; then
+    echo "Another ColosseumBytes TinyCP cleanup is already running."
+    exit 75
+fi
+
+log()
+{
+    local msg="$*"
+    printf '%s\n' "$msg"
+    logger -t "$LOG_TAG" -- "$msg"
+}
+
+allowed_file()
+{
+    case "$1" in
+        apache.conf|\
+        apache.conf.rollback|\
+        ssl/*|\
+        letsencrypt/*|\
+        php-sessions/*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+validate_candidate()
+{
+    local active="$1"
+    local domain="$2"
+    local deleted="$DELETED_BASE/$domain"
+    local home_archive="$deleted/home.tar.gz"
+    local www_archive="$deleted/www.tar.gz"
+    local rel
+    local archive_time
+    local now
+    local age
+    local metadata_tmp
+    local metadata
+    local archived_domain
+    local document_root
+
+    REASON=""
+    DOCUMENT_ROOT=""
+
+    if [[ -f "$active/domain.json" ]]; then
+        REASON="domain.json still exists"
+        return 1
+    fi
+
+    if [[ ! -f "$active/apache.conf" ]]; then
+        REASON="apache.conf is absent"
+        return 1
+    fi
+
+    if [[ ! -d "$deleted" ]]; then
+        REASON="TinyCP deleted backup is absent"
+        return 1
+    fi
+
+    if [[ ! -f "$home_archive" || ! -f "$www_archive" ]]; then
+        REASON="home.tar.gz or www.tar.gz is missing"
+        return 1
+    fi
+
+    if ! "$REAL_GZIP" -t "$home_archive" >/dev/null 2>&1; then
+        REASON="home.tar.gz failed integrity check"
+        return 1
+    fi
+
+    if ! "$REAL_GZIP" -t "$www_archive" >/dev/null 2>&1; then
+        REASON="www.tar.gz failed integrity check"
+        return 1
+    fi
+
+    archive_time="$(stat -c '%Y' "$home_archive" 2>/dev/null || echo 0)"
+    now="$(date +%s)"
+    age=$(( now - archive_time ))
+
+    if (( age < MIN_AGE )); then
+        REASON="backup is only ${age}s old; minimum is ${MIN_AGE}s"
+        return 1
+    fi
+
+    if find "$active" -mindepth 1 -type l -print -quit 2>/dev/null \
+        | grep -q .; then
+        REASON="symbolic link found in residual directory"
+        return 1
+    fi
+
+    while IFS= read -r rel; do
+        if ! allowed_file "$rel"; then
+            REASON="unexpected residual file: $rel"
+            return 1
+        fi
+    done < <(
+        find "$active" -mindepth 1 -type f -printf '%P\n' 2>/dev/null
+    )
+
+    if ! awk -v d="$domain" '
+        BEGIN {
+            count = 0
+            bad = 0
+        }
+
+        tolower($1) == "servername" {
+            value = $2
+
+            # TinyCP writes:
+            #   ServerName "example.com"
+            #
+            # Normalize surrounding double quotes only.
+            gsub(/^"/, "", value)
+            gsub(/"$/, "", value)
+
+            count++
+
+            if (value != d)
+                bad = 1
+        }
+
+        END {
+            exit(count > 0 && bad == 0 ? 0 : 1)
+        }
+    ' "$active/apache.conf"; then
+        REASON="apache.conf ServerName does not match domain $domain"
+        return 1
+    fi
+
+    metadata_tmp="$(mktemp)"
+
+    if ! "$REAL_TAR" -xOzf "$home_archive" domain.json \
+        >"$metadata_tmp" 2>/dev/null; then
+        rm -f "$metadata_tmp"
+        REASON="domain.json could not be read from home.tar.gz"
+        return 1
+    fi
+
+    metadata="$(
+        /usr/bin/python3 - "$metadata_tmp" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+domain = data.get("domain_name")
+docroot = data.get("document_root")
+
+if not isinstance(domain, str) or not domain:
+    raise SystemExit(1)
+
+if not isinstance(docroot, str) or not docroot.startswith("/"):
+    raise SystemExit(1)
+
+print(domain)
+print(docroot)
+PY
+    )"
+    rc=$?
+
+    rm -f "$metadata_tmp"
+
+    if [[ "$rc" -ne 0 ]]; then
+        REASON="invalid domain.json inside home.tar.gz"
+        return 1
+    fi
+
+    archived_domain="$(printf '%s\n' "$metadata" | sed -n '1p')"
+    document_root="$(printf '%s\n' "$metadata" | sed -n '2p')"
+
+    if [[ "$archived_domain" != "$domain" ]]; then
+        REASON="archive domain mismatch: $archived_domain"
+        return 1
+    fi
+
+    if [[ -d "$document_root" ]] &&
+       find "$document_root" -mindepth 1 -print -quit 2>/dev/null \
+           | grep -q .; then
+        REASON="DocumentRoot is not empty: $document_root"
+        return 1
+    fi
+
+    DOCUMENT_ROOT="$document_root"
+    return 0
+}
+
+apply_candidate()
+{
+    local active="$1"
+    local domain="$2"
+    local stamp
+    local quarantine
+
+    stamp="$(date +%Y%m%d_%H%M%S)"
+    quarantine="$QUARANTINE_BASE/${domain}-${stamp}"
+
+    mkdir -p "$QUARANTINE_BASE"
+
+    log "ColosseumBytes: quarantining TinyCP ghost domain=$domain"
+    log "Residual: $active"
+    log "Quarantine: $quarantine"
+
+    if ! mv -- "$active" "$quarantine"; then
+        log "ERROR: unable to move residual domain=$domain"
+        return 1
+    fi
+
+    if ! "$APACHECTL" configtest >/dev/null 2>&1; then
+        log "ERROR: Apache configtest failed; rolling back domain=$domain"
+        mv -- "$quarantine" "$active" || true
+        return 1
+    fi
+
+    if ! systemctl reload apache2; then
+        log "ERROR: Apache reload failed; rolling back domain=$domain"
+
+        mv -- "$quarantine" "$active" || true
+
+        "$APACHECTL" configtest >/dev/null 2>&1 || true
+        systemctl reload apache2 >/dev/null 2>&1 || true
+
+        return 1
+    fi
+
+    log "SUCCESS: TinyCP ghost removed from Apache domain=$domain"
+    log "Recovery backup preserved: $DELETED_BASE/$domain"
+    log "Residual preserved: $quarantine"
+
+    if [[ -n "$DOCUMENT_ROOT" && -d "$DOCUMENT_ROOT" ]]; then
+        log "DocumentRoot left untouched: $DOCUMENT_ROOT"
+    fi
+}
+
+found=0
+
+for active in "$ACTIVE_BASE"/*; do
+    [[ -d "$active" ]] || continue
+
+    domain="${active##*/}"
+
+    # Cheap pre-filter: legitimate active domains have domain.json.
+    [[ ! -f "$active/domain.json" ]] || continue
+    [[ -f "$active/apache.conf" ]] || continue
+    [[ -d "$DELETED_BASE/$domain" ]] || continue
+
+    echo
+    echo "=== Candidate: $domain ==="
+
+    if validate_candidate "$active" "$domain"; then
+        found=$((found + 1))
+
+        echo "State       : VALID TinyCP ghost signature"
+        echo "DocumentRoot: $DOCUMENT_ROOT"
+
+        if [[ "$MODE" == "--apply" ]]; then
+            apply_candidate "$active" "$domain"
+        else
+            echo "Action      : scan only; no changes made"
+        fi
+    else
+        echo "State       : REFUSED"
+        echo "Reason      : $REASON"
+    fi
+done
+
+echo
+
+if (( found == 0 )); then
+    echo "No validated TinyCP ghost domains found."
+elif [[ "$MODE" == "--scan" ]]; then
+    echo "$found validated ghost candidate(s) found."
+    echo "No changes were made."
+else
+    echo "$found validated ghost candidate(s) processed."
+fi

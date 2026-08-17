@@ -1,0 +1,28 @@
+# Editor / OS
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Temporary / local engineering files
+*.bak
+*.backup
+*.before-*
+*.rollback
+*.tmp
+
+# Logs
+*.log
+
+# Local archives / packages
+*.tar
+*.tar.gz
+*.tgz
+
+# Secrets / local configuration
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx

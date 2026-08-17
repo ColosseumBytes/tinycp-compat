@@ -1,0 +1,38 @@
+ColosseumBytes TinyCP Compatibility Layer
+==========================================
+
+Release: 1.0.1
+
+Validated environment
+---------------------
+
+TinyCP:
+- Version 2.321.0
+
+Apache:
+- apache2-bin 2.4.41-4ubuntu3.23+esm6
+
+Operating system:
+- Ubuntu 20.04.6 LTS
+
+Kernel used during validation:
+- 5.4.0-233-generic
+
+Expected proxy_http2 state
+--------------------------
+
+- dpkg-divert present for proxy_http2.load
+- compatibility placeholder proxy_http2.load present
+- original proxy_http2.load preserved as proxy_http2.load.distrib
+- real proxy_http2_module NOT loaded by Apache
+- proxy_http2_module compatibility view exposed only to TinyCP
+
+Scope
+-----
+
+This release was developed and end-to-end tested against the exact
+TinyCP and Apache versions listed above.
+
+The compatibility layer intentionally performs strict version checks.
+A different TinyCP or Apache package version should be reviewed and
+revalidated before the workaround is considered supported.

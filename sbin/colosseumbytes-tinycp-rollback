@@ -1,0 +1,116 @@
+#!/bin/bash
+#
+# ColosseumBytes - TinyCP Compatibility Layer Rollback
+# Version 1.0.1
+#
+
+set -u
+set -o pipefail
+
+STATE="/var/lib/colosseumbytes/tinycp-compat"
+
+OFFICIAL_LIB="/usr/local/lib/colosseumbytes/tinycp-compat"
+
+DROPIN_DIR="/etc/systemd/system/tinycp.service.d"
+OFFICIAL_DROPIN="$DROPIN_DIR/colosseumbytes-compat.conf"
+LEGACY_DROPIN="$DROPIN_DIR/apachectl-compat.conf"
+
+if [[ "$(id -u)" -ne 0 ]]; then
+    echo "ERROR: must run as root"
+    exit 77
+fi
+
+if [[ ! -f "$STATE/last-backup" ]]; then
+    echo "ERROR: no ColosseumBytes installation backup recorded"
+    exit 1
+fi
+
+BACKUP="$(cat "$STATE/last-backup")"
+
+if [[ ! -d "$BACKUP" ]]; then
+    echo "ERROR: backup directory does not exist: $BACKUP"
+    exit 1
+fi
+
+echo '============================================================'
+echo ' ColosseumBytes TinyCP Compatibility Layer v1.0.1'
+echo ' Rollback'
+echo '============================================================'
+echo
+echo "Backup: $BACKUP"
+
+echo
+echo '=== RESTORE FILES ==='
+
+if [[ -d "$BACKUP/official-lib" ]]; then
+    rm -rf "$OFFICIAL_LIB"
+    install -d -m 0755 "$(dirname "$OFFICIAL_LIB")"
+    cp -a "$BACKUP/official-lib" "$OFFICIAL_LIB"
+
+    echo "Previous compatibility library restored."
+else
+    echo "No previous official compatibility library in backup."
+fi
+
+for name in \
+    colosseumbytes-tinycp-ghost-cleanup \
+    colosseumbytes-tinycp-health \
+    colosseumbytes-tinycp-rollback
+do
+    if [[ -f "$BACKUP/$name" ]]; then
+        cp -a "$BACKUP/$name" "/usr/local/sbin/$name"
+        echo "Restored: $name"
+    fi
+done
+
+echo
+echo '=== RESTORE SYSTEMD ==='
+
+rm -f "$OFFICIAL_DROPIN"
+rm -f "$LEGACY_DROPIN"
+
+if [[ -f "$BACKUP/colosseumbytes-compat.conf" ]]; then
+    cp -a \
+        "$BACKUP/colosseumbytes-compat.conf" \
+        "$OFFICIAL_DROPIN"
+
+    echo "Previous official TinyCP drop-in restored."
+
+elif [[ -f "$BACKUP/apachectl-compat.conf" ]]; then
+    cp -a \
+        "$BACKUP/apachectl-compat.conf" \
+        "$LEGACY_DROPIN"
+
+    echo "Previous laboratory TinyCP drop-in restored."
+
+else
+    echo "No previous TinyCP compatibility drop-in was present."
+fi
+
+systemctl daemon-reload
+
+echo
+echo '=== RESTART TINYCP ==='
+
+systemctl restart tinycp
+
+sleep 2
+
+if ! systemctl is-active --quiet tinycp; then
+    echo "ERROR: TinyCP is not active after rollback."
+    exit 1
+fi
+
+echo "TinyCP: active"
+
+if ! /usr/sbin/apache2ctl configtest >/dev/null 2>&1; then
+    echo "ERROR: Apache configuration invalid after rollback."
+    exit 1
+fi
+
+echo "Apache: Syntax OK"
+
+echo
+echo '============================================================'
+echo ' ROLLBACK COMPLETED'
+echo '============================================================'
